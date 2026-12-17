@@ -8,8 +8,11 @@ use jiff::Timestamp;
 use super::{Store, add_to_integer};
 use crate::config::cache::DatabaseStore as DatabaseStoreConfig;
 use crate::container::{Container, ContainerInternals as _};
-use crate::db::{Builder, Connection, DatabaseManager, Driver, Values, col, values};
+use crate::db::{Builder, Connection, DatabaseError, DatabaseManager, Driver, ErrorKind, Values, col, values};
 use crate::error::Result;
+
+/// How many times a lock release runs again after the database picks it as a deadlock victim.
+const RELEASE_DEADLOCK_RETRIES: u32 = 2;
 
 pub(super) struct DatabaseStore {
     database: Arc<DatabaseManager>,
@@ -324,28 +327,42 @@ impl Store for DatabaseStore {
         self.prune_when_due();
         let locks = self.locks()?;
         let expiration = self.lock_expiration(ttl)?;
-        let inserted = locks
-            .insert_or_ignore(values! { key: name, owner: owner, expiration: expiration })
-            .await?;
+        let inserted = lost_race(
+            locks
+                .insert_or_ignore(values! { key: name, owner: owner, expiration: expiration })
+                .await,
+        )?;
 
         let acquired = inserted > 0
-            || locks
-                .filter(col("key").eq(name) & col("expiration").le(now()))
-                .update(values! { owner: owner, expiration: expiration })
-                .await?
-                > 0;
+            || lost_race(
+                locks
+                    .filter(col("key").eq(name) & col("expiration").le(now()))
+                    .update(values! { owner: owner, expiration: expiration })
+                    .await,
+            )? > 0;
 
         Ok(acquired)
     }
 
     async fn release_lock(&self, name: &str, owner: &str) -> Result<bool> {
-        let released = self
-            .locks()?
-            .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(now()))
-            .delete()
-            .await?;
-
-        Ok(released > 0)
+        // A release the database rolled back as a deadlock victim still holds the lock, so it runs
+        // again rather than leaving waiters blocked until the lock expires.
+        let mut deadlocks = 0;
+        loop {
+            let released = self
+                .locks()?
+                .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(now()))
+                .delete()
+                .await;
+            match released {
+                Err(error) if deadlocks < RELEASE_DEADLOCK_RETRIES && is_deadlock(&error) => {
+                    deadlocks += 1;
+                    // The statement it collided with usually finishes within a few milliseconds.
+                    tokio::time::sleep(Duration::from_millis(10 * u64::from(deadlocks))).await;
+                }
+                released => return Ok(released? > 0),
+            }
+        }
     }
 
     async fn force_release_lock(&self, name: &str) -> Result<()> {
@@ -371,6 +388,26 @@ impl Store for DatabaseStore {
             .value("owner")
             .await
     }
+}
+
+/// Count a lock statement the database rolled back as a deadlock victim as one that changed no rows,
+/// so the caller lost the race for the lock and may try again.
+///
+/// On MySQL, MariaDB and PostgreSQL, the only drivers that report deadlocks, lock statements run
+/// [outside any transaction](Connection::outside_transaction), so a deadlock rolls back only the
+/// statement and never an application's transaction.
+fn lost_race(changed: Result<u64>) -> Result<u64> {
+    match changed {
+        Err(error) if is_deadlock(&error) => Ok(0),
+        changed => changed,
+    }
+}
+
+fn is_deadlock(error: &crate::Error) -> bool {
+    error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+        .is_some_and(|server| server.kind == ErrorKind::Deadlock)
 }
 
 fn now() -> Timestamp {

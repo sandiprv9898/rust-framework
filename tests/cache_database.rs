@@ -482,6 +482,194 @@ async fn mysql_stores_values_in_their_tables() -> laravel::Result<()> {
     app.scope(transaction_increment_contract).await
 }
 
+/// An application on `LARAVEL_TEST_MYSQL_URL` whose `database` store keeps its locks in `locks`, so a
+/// test that adds triggers to that table doesn't affect the other tests running at the same time.
+#[cfg(feature = "database-mysql")]
+async fn mysql_lock_application(locks: &'static str) -> laravel::Result<Application> {
+    let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
+    let values = format!("{locks}_values");
+    let table = values.clone();
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("CACHE_STORE", "database")]))
+        .with_config(move |config, _| {
+            config.database.default = "cache".into();
+            config.database.add_connection("cache", ConnectionConfig::new(url));
+            config.cache.add_store(
+                "database",
+                DatabaseStore::new().table(table).lock_table(locks).without_pruning(),
+            );
+        })
+        .create();
+    recreate_tables(&db_connection(&app).await?, &[values.as_str(), locks]).await?;
+
+    Ok(app)
+}
+
+#[cfg(feature = "database-mysql")]
+async fn mysql_statement(app: &Application, sql: &str) -> laravel::Result<()> {
+    db_connection(app)
+        .await?
+        .query(db::AssertSqlSafe(sql.to_owned()))
+        .unprepared()
+        .await?;
+
+    Ok(())
+}
+
+/// A lock insert the server rolls back as a deadlock victim loses the race instead of failing.
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn mysql_a_deadlocked_lock_insert_loses_the_race() -> laravel::Result<()> {
+    let app = mysql_lock_application("deadlocked_insert_locks").await?;
+    mysql_statement(
+        &app,
+        "CREATE TRIGGER deadlocked_insert BEFORE INSERT ON deadlocked_insert_locks FOR EACH ROW \
+         SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, MESSAGE_TEXT = 'Deadlock'",
+    )
+    .await?;
+
+    app.scope(async || {
+        assert!(!cache::lock("report", MINUTE)?.acquire().await?);
+        let waited = cache::lock("report", MINUTE)?
+            .block(Duration::from_millis(600))
+            .get(async || Ok(()))
+            .await
+            .unwrap_err();
+        assert!(
+            waited.is::<cache::LockTimeout>(),
+            "the wait times out rather than failing: {waited}"
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    mysql_statement(&app, "DROP TRIGGER deadlocked_insert").await
+}
+
+/// Taking over an expired lock loses the race when the server rolls the update back as a deadlock
+/// victim, and succeeds once it doesn't.
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn mysql_a_deadlocked_lock_takeover_loses_the_race() -> laravel::Result<()> {
+    let app = mysql_lock_application("deadlocked_takeover_locks").await?;
+    app.scope(async || {
+        assert!(cache::lock("report", MINUTE)?.acquire().await?);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    mysql_statement(
+        &app,
+        "UPDATE deadlocked_takeover_locks SET expiration = '2000-01-01 00:00:00'",
+    )
+    .await?;
+    mysql_statement(
+        &app,
+        "CREATE TRIGGER deadlocked_takeover BEFORE UPDATE ON deadlocked_takeover_locks FOR EACH ROW \
+         SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, MESSAGE_TEXT = 'Deadlock'",
+    )
+    .await?;
+
+    app.scope(async || {
+        assert!(!cache::lock("report", MINUTE)?.acquire().await?);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    mysql_statement(&app, "DROP TRIGGER deadlocked_takeover").await?;
+    app.scope(async || {
+        assert!(cache::lock("report", MINUTE)?.acquire().await?);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// A release the server rolls back as a deadlock victim runs again, twice at most. The countdown is
+/// a MyISAM table, which keeps its changes when the deadlocked statement is rolled back.
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn mysql_a_deadlocked_lock_release_runs_again() -> laravel::Result<()> {
+    let app = mysql_lock_application("deadlocked_release_locks").await?;
+    for sql in [
+        "DROP TABLE IF EXISTS deadlocked_releases",
+        "CREATE TABLE deadlocked_releases (remaining INT NOT NULL) ENGINE = MyISAM",
+        "INSERT INTO deadlocked_releases VALUES (2)",
+        "CREATE TRIGGER deadlocked_release BEFORE DELETE ON deadlocked_release_locks FOR EACH ROW \
+         BEGIN \
+           IF (SELECT remaining FROM deadlocked_releases) > 0 THEN \
+             UPDATE deadlocked_releases SET remaining = remaining - 1; \
+             SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, MESSAGE_TEXT = 'Deadlock'; \
+           END IF; \
+         END",
+    ] {
+        mysql_statement(&app, sql).await?;
+    }
+
+    app.scope(async || {
+        let lock = cache::lock("report", MINUTE)?;
+        assert!(lock.acquire().await?);
+        assert!(lock.release().await?, "two deadlocks in a row are retried");
+        assert!(cache::lock("report", MINUTE)?.acquire().await?, "the lock was released");
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    mysql_statement(&app, "UPDATE deadlocked_releases SET remaining = 3").await?;
+    app.scope(async || {
+        let lock = cache::lock("again", MINUTE)?;
+        assert!(lock.acquire().await?);
+        let error = lock.release().await.unwrap_err();
+        assert!(
+            error.to_string().contains("Deadlock"),
+            "a third deadlock fails: {error}"
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    mysql_statement(&app, "DROP TRIGGER deadlocked_release").await?;
+    mysql_statement(&app, "DROP TABLE deadlocked_releases").await
+}
+
+/// Many waiters on one lock make InnoDB pick some of their lock statements as deadlock victims. A
+/// waiter treats that as a lost race and keeps waiting rather than failing.
+#[cfg(feature = "database-mysql")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn mysql_lock_waiters_keep_waiting_through_deadlocks() -> laravel::Result<()> {
+    let app = mysql_lock_application("contended_locks").await?;
+
+    app.scope(async || {
+        let tasks: Vec<_> = (0..30)
+            .map(|_| {
+                laravel::task::spawn(async {
+                    let mut failures = Vec::new();
+                    for _ in 0..20 {
+                        let waited = cache::lock("report", MINUTE)?.block(MINUTE).get(async || Ok(())).await;
+                        if let Err(error) = waited {
+                            failures.push(error.to_string());
+                        }
+                    }
+                    Ok::<_, laravel::Error>(failures)
+                })
+            })
+            .collect();
+        let mut failures = Vec::new();
+        for task in tasks {
+            failures.extend(task.await.expect("the task doesn't panic")?);
+        }
+
+        assert!(
+            failures.is_empty(),
+            "{} of 600 waits failed: {:?}",
+            failures.len(),
+            failures.first()
+        );
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn cache_prune_deletes_expired_values_and_locks() -> laravel::Result<()> {
     let directory = TempDir::new("cache-sqlite-prune");
