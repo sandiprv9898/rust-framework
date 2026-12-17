@@ -43,6 +43,18 @@ Keys that earlier versions stored are in uppercase, and a `Ulid` is now bound in
 
 **What to search for:** `TypesenseEngine {` across `src/` and `tests/`.
 
+#### `RequestGuard::user` takes `&mut Request`
+
+`RequestGuard::user` now receives `&mut Request`, so a guard can add verified credentials to the request's extensions. An implementation that declares `request: &Request` fails with `E0053: method user has an incompatible type for trait`. Change the parameter to `request: &mut Request`.
+
+**What to search for:** `impl RequestGuard for` across `src/` and `tests/`.
+
+#### `S3Disk` has a `prefix` field
+
+`laravel::config::filesystems::S3Disk` gains `prefix`, read from `AWS_PREFIX`. A struct literal that lists every field no longer compiles. Add `prefix: String::new()` to keep using the bucket root, or build the disk with `S3Disk::new(bucket, region)` and set the prefix with `S3Disk::prefix`.
+
+**What to search for:** `S3Disk {` across `src/` and `tests/`.
+
 ---
 
 ### Behavioral changes and optional cleanups
