@@ -166,6 +166,16 @@ impl<'a> Field<'a> {
         })
     }
 
+    fn separator(&self) -> Option<&LitStr> {
+        match &self.source {
+            Some(Source::Variables {
+                format: Format::List(separator),
+                ..
+            }) => Some(separator),
+            _ => None,
+        }
+    }
+
     fn unit(&self) -> Option<Unit> {
         match &self.source {
             Some(Source::Variables {
@@ -183,18 +193,26 @@ impl<'a> Field<'a> {
             return quote_spanned!(ty.span()=> #ident: ::std::default::Default::default());
         };
 
-        let value = match (self.unit(), default) {
-            (Some(unit), _) => {
+        let value = match (self.unit(), self.separator(), default) {
+            (Some(unit), _, _) => {
                 let duration = unit.duration(default);
                 quote!(::std::convert::Into::into(#duration))
             }
             (
                 None,
+                Some(separator),
+                Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(_), ..
+                }),
+            ) => quote!(::laravel::config::__split(#default, #separator)),
+            (
+                None,
+                None,
                 Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Str(_), ..
                 }),
             ) => quote!(::std::convert::Into::into(#default)),
-            (None, _) => quote!(#default),
+            (None, _, _) => quote!(#default),
         };
         let value = if option_inner(ty).is_some() {
             quote!(::std::option::Option::Some(#value))
@@ -565,6 +583,8 @@ mod tests {
                 level: Option<String>,
                 #[env("APP_PREVIOUS_KEYS", separator = ",")]
                 previous_keys: Vec<String>,
+                #[env("TRUSTED_PROXIES", separator = ",", default = "10.0.0.0/8,127.0.0.1/32")]
+                trusted_proxies: Vec<String>,
                 #[env("STRIPE_KEY", required)]
                 stripe_key: String,
                 #[env(with = cookie_from_app_name)]
@@ -575,11 +595,17 @@ mod tests {
         "#;
         let expanded = expand(syn::parse_str(input).unwrap()).unwrap().to_string();
 
+        let compact: String = expanded.split_whitespace().collect();
+        assert!(
+            compact.contains(r#"__split("10.0.0.0/8,127.0.0.1/32",",")"#),
+            "a list's string default is split like its variable\n{expanded}"
+        );
         for row in [
             "| `host` | `SERVER_HOST` | `127.0.0.1` |",
             "| `shutdown_timeout` | `SERVER_SHUTDOWN_TIMEOUT`, in seconds | `20` seconds |",
             "| `level` | `RUST_LOG`, then `LOG_LEVEL` | none |",
             "| `previous_keys` | `APP_PREVIOUS_KEYS`, comma-separated | none |",
+            "| `trusted_proxies` | `TRUSTED_PROXIES`, comma-separated | `10.0.0.0/8,127.0.0.1/32` |",
             "| `stripe_key` | `STRIPE_KEY`, required | the type's default |",
             "| `cookie` | read by `cookie_from_app_name` | the type's default |",
             "| `files` |  | `PathBuf::from(\\\"storage\\\")` |",

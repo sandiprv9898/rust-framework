@@ -24,12 +24,45 @@ pub struct Services {
     pub log_level: String,
     #[env("WEBHOOK_SOURCES", separator = ",", default = vec!["stripe".to_owned()])]
     pub webhook_sources: Vec<String>,
+    #[env("WEBHOOK_HOSTS", separator = ",", default = "a.test, b.test")]
+    pub webhook_hosts: Vec<String>,
     #[env("WEBHOOK_TAGS", separator = "|")]
     pub webhook_tags: Vec<String>,
     #[env(with = region_from_env, default = "us")]
     pub region: String,
     #[section(default = 3)]
     pub retries: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Section)]
+pub struct Lists {
+    #[env("LIST_PIPED", separator = "|", default = "a | b ||")]
+    pub piped: Vec<String>,
+    #[env("LIST_OPTIONAL", separator = ",", default = "x,y")]
+    pub optional: Option<Vec<String>>,
+    #[env("LIST_EMPTY", separator = ",", default = "")]
+    pub empty: Vec<String>,
+}
+
+#[test]
+fn a_list_reads_its_string_default_like_its_variable() {
+    let lists = Lists {
+        piped: vec!["a".to_owned(), "b".to_owned()],
+        optional: Some(vec!["x".to_owned(), "y".to_owned()]),
+        empty: Vec::new(),
+    };
+    assert_eq!(Lists::default(), lists);
+    assert_eq!(Lists::from_env(&Env::default()), lists);
+
+    let env = Env::from_iter([("LIST_PIPED", "c"), ("LIST_OPTIONAL", "z"), ("LIST_EMPTY", "e")]);
+    assert_eq!(
+        Lists::from_env(&env),
+        Lists {
+            piped: vec!["c".to_owned()],
+            optional: Some(vec!["z".to_owned()]),
+            empty: vec!["e".to_owned()],
+        }
+    );
 }
 
 fn region_from_env(env: &Env) -> Option<String> {
@@ -47,6 +80,7 @@ fn derived_sections_start_from_their_declared_defaults() {
             cache_for: None,
             log_level: "info".to_owned(),
             webhook_sources: vec!["stripe".to_owned()],
+            webhook_hosts: vec!["a.test".to_owned(), "b.test".to_owned()],
             webhook_tags: Vec::new(),
             region: "us".to_owned(),
             retries: 3,
@@ -78,6 +112,7 @@ fn derived_sections_read_each_variable_over_its_default() {
             cache_for: Some(5.minutes().into()),
             log_level: "debug".to_owned(),
             webhook_sources: vec!["stripe".to_owned(), "github".to_owned()],
+            webhook_hosts: vec!["a.test".to_owned(), "b.test".to_owned()],
             webhook_tags: vec!["a".to_owned(), "b".to_owned()],
             region: "eu".to_owned(),
             retries: 3,

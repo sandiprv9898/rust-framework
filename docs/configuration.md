@@ -200,7 +200,7 @@ Each field's `#[env(..)]` takes the variable's name, followed by any of these op
 | `required` | The application won't start without the variable | `#[env("STRIPE_KEY", required)]` |
 | `default = ..` | The value to use when the variable isn't set | `#[env("STRIPE_REGION", default = "us")]` gives `"us"` |
 | `seconds`, `minutes` | The variable is a whole number of seconds or minutes | `#[env("STRIPE_TIMEOUT", seconds)]` reads `STRIPE_TIMEOUT=30` as 30 seconds |
-| `separator = ","` | The variable is a list, split on the separator, for a `Vec<String>` field | `#[env("ADMIN_ROLES", separator = ",")]` reads `ADMIN_ROLES=admin,editor` as `["admin", "editor"]` |
+| `separator = ","` | The variable is a list, split on the separator, for a `Vec<String>` field | `#[env("ADMIN_ROLES", separator = ",")]` reads `ADMIN_ROLES=admin,editor` as `["admin", "editor"]`, and a string `default` is split and trimmed the same way |
 
 To use your section in a handler, accept it as a `Section` argument:
 
