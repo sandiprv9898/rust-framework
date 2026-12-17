@@ -300,20 +300,27 @@ impl Failed {
         self.0.clone().filter(col("job_id").eq(id.to_string()))
     }
 
-    pub(crate) async fn record(&self, job: &FailedJob) -> Result<()> {
+    /// Store `job`, replacing any earlier failure of the same job, and return the new row's ID.
+    pub(crate) async fn record(&self, job: &FailedJob) -> Result<i64> {
         self.forget(job.id).await?;
         self.0
-            .insert(values! {
-                job_id: job.id.to_string(),
-                connection: job.connection.as_str(),
-                queue: job.queue.as_str(),
-                payload: job.payload.as_str(),
-                error: job.error.as_str(),
-                failed_at: job.failed_at,
-            })
-            .await?;
+            .insert_get_id(
+                values! {
+                    job_id: job.id.to_string(),
+                    connection: job.connection.as_str(),
+                    queue: job.queue.as_str(),
+                    payload: job.payload.as_str(),
+                    error: job.error.as_str(),
+                    failed_at: job.failed_at,
+                },
+                "id",
+            )
+            .await
+    }
 
-        Ok(())
+    /// Remove the row with the ID `record` returned, leaving any later failure of the same job.
+    pub(crate) async fn forget_row(&self, row: i64) -> Result<bool> {
+        Ok(self.0.clone().filter(col("id").eq(row)).delete().await? > 0)
     }
 
     pub(crate) async fn all(&self) -> Result<Vec<FailedJob>> {

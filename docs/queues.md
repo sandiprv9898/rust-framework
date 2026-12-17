@@ -1380,7 +1380,7 @@ if let Some(sizes) = queue::manager().sizes("database", "emails").await? {
 <a name="failed-jobs"></a>
 ## Failed jobs
 
-Things don't always go as planned. When a job fails permanently, Laravel records it in the `failed_jobs` table. Run `queue:failed` to inspect failed jobs, ordered with the most recent first:
+Things don't always go as planned. When a job fails permanently, Laravel records it in the `failed_jobs` table before removing it from its queue. If the record can't be written, for example while the database is down, the job stays on its queue and a worker tries to record it again a minute later; its `failed` hook and `JobFailed` event run once it's recorded. Run `queue:failed` to inspect failed jobs, ordered with the most recent first:
 
 ```shell
 laravel queue:failed
@@ -1669,7 +1669,7 @@ impl ReservedJob for CloudflareJob {
 }
 ```
 
-Return `Reservation::Lost` from `renew`, `delete`, or `release` if the reservation lapsed and another worker claimed the job, signaling the current worker to stop touching it. You may also override `Driver::bulk` for batched pushes, `Driver::sizes` to report `QueueSizes`, and `ReservedJob::fail` if your backend records failed jobs itself.
+Return `Reservation::Lost` from `renew`, `delete`, or `release` if the reservation lapsed and another worker claimed the job, signaling the current worker to stop touching it. You may also override `Driver::bulk` for batched pushes, `Driver::sizes` to report `QueueSizes`, and `ReservedJob::fail`, together with `ReservedJob::keeps_failures`, if your backend records failed jobs itself.
 
 Register your driver by name in a service provider's `register` method:
 

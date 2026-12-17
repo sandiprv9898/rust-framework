@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use laravel::console::Signal;
 use laravel::container::Inject;
 use laravel::foundation::StartupError;
 use laravel::queue::Queueable;
-use laravel::queue::{Attempt, Driver, Reservation, ReservedJob, job};
+use laravel::queue::{Attempt, Driver, Failed, Reservation, ReservedJob, job};
 use laravel::testing::{MakesConsoleRequests, TestCommandResult};
 use laravel::time::ToSpan;
 
@@ -86,6 +87,13 @@ async fn records(app: &Application) -> Vec<String> {
 #[derive(Default)]
 struct Memory {
     jobs: Mutex<VecDeque<(String, String, u32)>>,
+    /// Whether deleting a job finds that another worker has taken it.
+    lose_on_delete: AtomicBool,
+    /// Whether renewing a job finds that another worker has taken it.
+    lose_on_renew: AtomicBool,
+    /// Whether the driver keeps failed jobs itself, in `kept`.
+    keeps_failures: AtomicBool,
+    kept: Mutex<Vec<String>>,
 }
 
 struct MemoryDriver(Arc<Memory>);
@@ -144,10 +152,18 @@ impl ReservedJob for MemoryJob {
     }
 
     async fn renew(&self) -> laravel::Result<Reservation> {
+        if self.memory.lose_on_renew.load(Ordering::SeqCst) {
+            return Ok(Reservation::Lost);
+        }
+
         Ok(Reservation::Held)
     }
 
     async fn delete(&self) -> laravel::Result<Reservation> {
+        if self.memory.lose_on_delete.load(Ordering::SeqCst) {
+            return Ok(Reservation::Lost);
+        }
+
         Ok(Reservation::Held)
     }
 
@@ -158,6 +174,22 @@ impl ReservedJob for MemoryJob {
             .unwrap()
             .push_back((self.queue.clone(), self.payload.clone(), self.attempts));
         Ok(Reservation::Held)
+    }
+
+    fn keeps_failures(&self) -> bool {
+        self.memory.keeps_failures.load(Ordering::SeqCst)
+    }
+
+    async fn fail(&self, _error: &laravel::Error) -> laravel::Result<Failed> {
+        if self.delete().await? == Reservation::Lost {
+            return Ok(Failed::Lost);
+        }
+        if self.keeps_failures() {
+            self.memory.kept.lock().unwrap().push(self.payload.clone());
+            return Ok(Failed::Kept);
+        }
+
+        Ok(Failed::Removed)
     }
 }
 
@@ -235,6 +267,138 @@ async fn registered_drivers_keep_and_hand_out_jobs_for_the_worker() {
         .await
         .unwrap();
     assert_eq!(sizes, None, "a driver that doesn't count its jobs says so");
+}
+
+#[cfg(feature = "database-sqlite")]
+mod failed_jobs {
+    use laravel::config::database::ConnectionConfig as DatabaseConnection;
+    use laravel::db;
+
+    use super::*;
+    use crate::queue::database::create_failed_table;
+
+    async fn application(memory: Arc<Memory>) -> (crate::support::TempDir, Application) {
+        let directory = crate::support::TempDir::new("queue-drivers-failed");
+        let url = format!("sqlite://{}?mode=rwc", directory.join("failed.sqlite").display());
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .with_config(move |config, _| {
+                config.database.default = "primary".into();
+                config
+                    .database
+                    .connections
+                    .insert("primary".into(), DatabaseConnection::new(url));
+                config.queue.default = "memory".into();
+                config
+                    .queue
+                    .add_connection("memory", ConnectionConfig::custom("Memory").queue("drivers"));
+            })
+            .with_services(|services| {
+                services.instance(Records::default());
+            })
+            .with_services(move |app| {
+                app.queue().extend("memory", move |_app, _definition| {
+                    let memory = Arc::clone(&memory);
+                    async move { Ok(MemoryDriver(memory)) }
+                });
+            })
+            .create();
+        app.scope(async || {
+            let connection = db::default_connection()?;
+            connection
+                .query(create_failed_table(connection.driver()))
+                .statement()
+                .await
+        })
+        .await
+        .unwrap();
+
+        (directory, app)
+    }
+
+    async fn stored(app: &Application) -> i64 {
+        app.scope(async || {
+            db::default_connection()?
+                .query("SELECT COUNT(*) FROM failed_jobs")
+                .scalar::<i64>()
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_another_worker_took_over_isnt_stored() {
+        let memory = Arc::new(Memory::default());
+        memory.lose_on_delete.store(true, Ordering::SeqCst);
+        let (_directory, app) = application(Arc::clone(&memory)).await;
+        app.scope(async || Flaky { id: 1, failures: 5 }.dispatch().await)
+            .await
+            .unwrap();
+
+        work(&app, "").await.assert_successful();
+        assert_eq!(
+            stored(&app).await,
+            0,
+            "the copy stored before the job was lost is forgotten"
+        );
+        assert_eq!(
+            records(&app).await,
+            ["flaky 1 ran as attempt 1", "flaky 1 ran as attempt 2"],
+            "the worker that lost the job runs no failed hook"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_found_lost_before_its_stored_isnt_stored() {
+        let memory = Arc::new(Memory::default());
+        memory.lose_on_renew.store(true, Ordering::SeqCst);
+        let (_directory, app) = application(Arc::clone(&memory)).await;
+        app.scope(async || Flaky { id: 1, failures: 5 }.dispatch().await)
+            .await
+            .unwrap();
+
+        work(&app, "").await.assert_successful();
+        assert_eq!(stored(&app).await, 0);
+        assert!(
+            !records(&app).await.iter().any(|line| line.starts_with("failed hook")),
+            "{:?}",
+            records(&app).await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_driver_that_keeps_failed_jobs_isnt_stored_by_the_worker() {
+        let memory = Arc::new(Memory::default());
+        memory.keeps_failures.store(true, Ordering::SeqCst);
+        let (_directory, app) = application(Arc::clone(&memory)).await;
+        app.scope(async || Flaky { id: 1, failures: 5 }.dispatch().await)
+            .await
+            .unwrap();
+
+        work(&app, "").await.assert_successful();
+        assert_eq!(stored(&app).await, 0);
+        assert_eq!(memory.kept.lock().unwrap().len(), 1);
+        assert_eq!(
+            records(&app).await.last().map(String::as_str),
+            Some("failed hook for flaky 1: flaky 1 broke")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_is_stored_before_its_driver_removes_it() {
+        let memory = Arc::new(Memory::default());
+        let (_directory, app) = application(Arc::clone(&memory)).await;
+        app.scope(async || Flaky { id: 1, failures: 5 }.dispatch().await)
+            .await
+            .unwrap();
+
+        work(&app, "").await.assert_successful();
+        assert_eq!(stored(&app).await, 1);
+        assert!(memory.kept.lock().unwrap().is_empty());
+        assert!(memory.jobs.lock().unwrap().is_empty());
+    }
 }
 
 struct PollingDriver(Arc<tokio::sync::Notify>);

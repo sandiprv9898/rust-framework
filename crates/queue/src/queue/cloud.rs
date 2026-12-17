@@ -240,6 +240,10 @@ impl ReservedJob for CloudJob {
         Ok(released)
     }
 
+    fn keeps_failures(&self) -> bool {
+        true
+    }
+
     async fn fail(&self, error: &Error) -> Result<Failed> {
         if self.delete_message().await? == Reservation::Lost {
             return Ok(Failed::Lost);

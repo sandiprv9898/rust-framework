@@ -225,11 +225,20 @@ pub trait ReservedJob: Send + Sync + 'static {
     /// Fails when the backend can't be reached.
     fn release(&self, delay: Duration) -> impl Future<Output = Result<Reservation>> + Send;
 
+    /// Whether the backend keeps failed jobs itself, so the worker doesn't store them with the
+    /// application's failed jobs.
+    ///
+    /// By default, this method returns `false`. A driver that returns [`Failed::Kept`] from
+    /// [`fail`](Self::fail), such as the Laravel Cloud driver, returns `true`.
+    fn keeps_failures(&self) -> bool {
+        false
+    }
+
     /// Remove a job that failed for good with `error`, and return what became of it.
     ///
-    /// By default, this method [deletes](Self::delete) the job, and the worker stores it with the
-    /// application's failed jobs. A driver whose backend keeps failed jobs itself, such as the Laravel
-    /// Cloud driver, records the failure there and returns [`Failed::Kept`].
+    /// By default, this method [deletes](Self::delete) the job. The worker has already stored it with
+    /// the application's failed jobs, unless [`keeps_failures`](Self::keeps_failures) is `true`, in
+    /// which case the driver records the failure itself and returns [`Failed::Kept`].
     ///
     /// # Errors
     ///
@@ -266,7 +275,7 @@ impl Reservation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Failed {
-    /// The job was removed, and the worker stores it with the application's failed jobs.
+    /// The job was removed, and the worker stored it with the application's failed jobs.
     Removed,
     /// The job was removed, and the driver kept the failure itself.
     Kept,
@@ -384,6 +393,7 @@ pub trait ErasedJob: Send + Sync {
     fn renew(&self) -> BoxFuture<'_, Result<Reservation>>;
     fn delete(&self) -> BoxFuture<'_, Result<Reservation>>;
     fn release(&self, delay: Duration) -> BoxFuture<'_, Result<Reservation>>;
+    fn keeps_failures(&self) -> bool;
     fn fail<'a>(&'a self, error: &'a Error) -> BoxFuture<'a, Result<Failed>>;
 }
 
@@ -410,6 +420,10 @@ impl<J: ReservedJob> ErasedJob for J {
 
     fn release(&self, delay: Duration) -> BoxFuture<'_, Result<Reservation>> {
         Box::pin(ReservedJob::release(self, delay))
+    }
+
+    fn keeps_failures(&self) -> bool {
+        ReservedJob::keeps_failures(self)
     }
 
     fn fail<'a>(&'a self, error: &'a Error) -> BoxFuture<'a, Result<Failed>> {

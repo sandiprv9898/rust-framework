@@ -50,6 +50,31 @@ impl Reject {
 }
 
 #[derive(Queueable)]
+struct GiveUp;
+
+#[job(tries = 3)]
+impl GiveUp {
+    async fn handle(self, records: Inject<Records>, attempt: &Attempt) {
+        records.push(format!("give up ran as attempt {}", attempt.number()));
+        attempt.fail(laravel::abort_with(422, "the import is invalid"));
+    }
+
+    async fn failed(self, error: &laravel::Error, records: Inject<Records>) {
+        records.push(format!("failed hook for give up: {error}"));
+    }
+}
+
+#[derive(Queueable)]
+struct BadBytes;
+
+#[job]
+impl BadBytes {
+    async fn handle(self) -> laravel::Result<()> {
+        Err(laravel::abort_with(500, "bad \0 byte"))
+    }
+}
+
+#[derive(Queueable)]
 struct Transcode;
 
 #[job(tries = 2)]
@@ -607,6 +632,24 @@ async fn sqlite_workers_retry_fail_and_recover_jobs() {
 async fn postgres_queues_push_and_work_jobs() {
     let url = std::env::var("LARAVEL_TEST_POSTGRES_URL").unwrap();
     database_contracts(url).await;
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_stores_a_failed_job_whose_error_has_a_nul_byte() {
+    let app = application(std::env::var("LARAVEL_TEST_POSTGRES_URL").unwrap()).await;
+    dispatch(&app, BadBytes).await;
+
+    work(&app, "").await.assert_successful();
+    assert!(rows(&app).await.is_empty());
+    let failures = failed(&app).await;
+    assert_eq!(failures.len(), 1);
+    assert!(
+        failures[0].error.contains("bad \u{FFFD} byte"),
+        "{:?}",
+        failures[0].error
+    );
 }
 
 #[cfg(feature = "database-mysql")]
@@ -1387,6 +1430,162 @@ mod sqlite {
             .await
             .assert_exit_code(1)
             .assert_error_output_contains("failed jobs aren't kept; `config.queue.failed` is `FailedJobs::Discard`");
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_that_cant_be_stored_stays_queued_until_it_is() {
+        let (_directory, url) = sqlite("queue-failed-store");
+        let app = application(url).await;
+        let id = dispatch(&app, Flaky { id: 1, failures: 9 }).await;
+        statement(&app, "UPDATE jobs SET attempts = 2").await;
+        statement(
+            &app,
+            "CREATE TRIGGER reject_failed BEFORE INSERT ON failed_jobs BEGIN SELECT RAISE(ABORT, 'rejected'); END",
+        )
+        .await;
+
+        work(&app, "").await.assert_successful();
+        assert_eq!(rows(&app).await, [row("default", 3, 60)], "the job stays on its queue");
+        assert!(failed(&app).await.is_empty());
+        assert_eq!(
+            records(&app).await,
+            ["flaky 1 ran as attempt 3"],
+            "no failed hook ran yet"
+        );
+        assert!(
+            !seen(&app).await.iter().any(|line| line.contains("failed for good")),
+            "{:?}",
+            seen(&app).await
+        );
+        assert!(
+            reported(&app).await.iter().any(|line| line.contains("rejected")),
+            "{:?}",
+            reported(&app).await
+        );
+
+        work(&app, "").await.assert_successful();
+        assert_eq!(rows(&app).await.len(), 1, "the job waits before it's stored again");
+
+        statement(&app, "DROP TRIGGER reject_failed").await;
+        app.travel(1.minutes());
+        work(&app, "").await.assert_successful();
+        assert!(rows(&app).await.is_empty());
+        let failures = failed(&app).await;
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].job_id, id.to_string());
+        assert!(
+            failures[0].error.contains("flaky 1 broke"),
+            "the job's own error is kept: {}",
+            failures[0].error
+        );
+        assert_eq!(
+            records(&app).await.len(),
+            2,
+            "the job didn't run again: {:?}",
+            records(&app).await
+        );
+        assert!(records(&app).await[1].starts_with("failed hook for flaky 1"));
+        assert_eq!(
+            seen(&app)
+                .await
+                .iter()
+                .filter(|line| line.contains("failed for good"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_that_gave_up_with_tries_left_doesnt_run_again_while_it_cant_be_stored() {
+        let (_directory, url) = sqlite("queue-failed-store-early");
+        let app = application(url).await;
+        let id = dispatch(&app, GiveUp).await;
+        statement(
+            &app,
+            "CREATE TRIGGER reject_failed BEFORE INSERT ON failed_jobs BEGIN SELECT RAISE(ABORT, 'rejected'); END",
+        )
+        .await;
+
+        work(&app, "").await.assert_successful();
+        assert_eq!(rows(&app).await, [row("default", 1, 60)]);
+        app.travel(1.minutes());
+        work(&app, "").await.assert_successful();
+        assert_eq!(
+            rows(&app).await,
+            [row("default", 2, 120)],
+            "still unstored, so still queued"
+        );
+
+        statement(&app, "DROP TRIGGER reject_failed").await;
+        app.travel(1.minutes());
+        work(&app, "").await.assert_successful();
+        assert!(rows(&app).await.is_empty());
+        let failures = failed(&app).await;
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].job_id, id.to_string());
+        assert!(
+            failures[0].error.contains("the import is invalid"),
+            "{}",
+            failures[0].error
+        );
+        assert_eq!(
+            records(&app).await,
+            [
+                "give up ran as attempt 1",
+                "failed hook for give up: the import is invalid"
+            ],
+            "the job ran once and its failed hook once"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_job_that_cant_be_stored_stays_queued_until_it_is() {
+        let (_directory, url) = sqlite("queue-unreadable-store");
+        let app = application(url).await;
+        statement(
+            &app,
+            &format!(
+                "INSERT INTO jobs (queue, payload, attempts, available_at, created_at) VALUES \
+                 ('default', 'not json', 0, {epoch}, {epoch})",
+                epoch = sql_at(0)
+            ),
+        )
+        .await;
+        statement(
+            &app,
+            "CREATE TRIGGER reject_failed BEFORE INSERT ON failed_jobs BEGIN SELECT RAISE(ABORT, 'rejected'); END",
+        )
+        .await;
+
+        work(&app, "").await.assert_successful();
+        assert_eq!(rows(&app).await, [row("default", 1, 60)]);
+        assert!(failed(&app).await.is_empty());
+
+        statement(&app, "DROP TRIGGER reject_failed").await;
+        app.travel(1.minutes());
+        work(&app, "")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("an unreadable job failed  ");
+        assert!(rows(&app).await.is_empty());
+        assert_eq!(failed(&app).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_error_with_a_nul_byte_is_stored() {
+        let (_directory, url) = sqlite("queue-failed-nul");
+        let app = application(url).await;
+        dispatch(&app, BadBytes).await;
+
+        work(&app, "").await.assert_successful();
+        assert!(rows(&app).await.is_empty());
+        let failures = failed(&app).await;
+        assert_eq!(failures.len(), 1);
+        assert!(
+            failures[0].error.contains("bad \u{FFFD} byte"),
+            "{:?}",
+            failures[0].error
+        );
     }
 
     #[tokio::test]

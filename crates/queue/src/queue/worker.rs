@@ -25,6 +25,10 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 const ERRORS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long a job that failed for good but couldn't be stored waits on its queue before a worker
+/// tries to store it again.
+const STORE_FAILED_RETRY: Duration = Duration::from_secs(60);
+
 #[derive(Debug)]
 pub(crate) struct Processed {
     pub(crate) name: String,
@@ -140,51 +144,112 @@ impl Worker {
             .unwrap_or_else(|| "an unreadable job".to_owned());
 
         let message = error.to_string();
-        match job.fail(&error).await? {
-            Failed::Lost => {
-                self.finish(Reservation::Lost);
-            }
-            failed => {
-                if failed == Failed::Removed {
-                    let id = field("id")
-                        .and_then(|id| id.parse().ok())
-                        .unwrap_or_else(JobId::generate);
-                    self.record(job, id, &error).await;
-                }
+        let id = field("id")
+            .and_then(|id| id.parse().ok())
+            .unwrap_or_else(JobId::generate);
+        let outcome = match self.fail(job, id, &error).await? {
+            Some(Failed::Lost) => JobOutcome::Failed,
+            Some(_) => {
                 Context::expect("a queue worker").report_rendered(&error);
+                JobOutcome::Failed
             }
-        }
+            None => JobOutcome::Retrying,
+        };
 
         Ok(Processed {
             name,
-            outcome: JobOutcome::Failed,
+            outcome,
             duration: started.elapsed(),
             error: Some(message),
         })
     }
 
+    /// Store a job that failed for good with the application's failed jobs, then remove it from its
+    /// queue, so the job is always in one place or the other.
+    ///
+    /// Returns `None` when the job couldn't be stored. It then stays on its queue, and a later
+    /// reservation fails it again.
+    async fn fail(&self, job: &Reserved, id: JobId, error: &Error) -> Result<Option<Failed>> {
+        let mut stored = None;
+        if !job.keeps_failures() && self.stores_failures() {
+            // Renewing first keeps the reservation through the write, and finds a job another worker
+            // has taken before anything is stored for it.
+            if job.renew().await? == Reservation::Lost {
+                self.finish(Reservation::Lost);
+                return Ok(Some(Failed::Lost));
+            }
+            match self.record(job, id, error).await {
+                Ok(row) => stored = row,
+                Err(store_error) => {
+                    Context::expect("a queue worker").report(store_error);
+                    self.finish(job.release(STORE_FAILED_RETRY).await?);
+                    return Ok(None);
+                }
+            }
+        }
+
+        let failed = job.fail(error).await?;
+        // Another worker owns the job now, or the driver kept the failure itself, so this worker's
+        // stored copy would be a duplicate.
+        if let Some(row) = stored
+            && failed != Failed::Removed
+        {
+            self.forget_row(row).await;
+        }
+        if failed == Failed::Lost {
+            self.finish(Reservation::Lost);
+        }
+
+        Ok(Some(failed))
+    }
+
     #[cfg(feature = "database")]
-    async fn record(&self, job: &Reserved, id: JobId, error: &Error) {
+    const fn stores_failures(&self) -> bool {
+        self.failed.is_some()
+    }
+
+    #[cfg(not(feature = "database"))]
+    #[expect(clippy::unused_self, reason = "the same signature as with a database")]
+    const fn stores_failures(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "database")]
+    async fn record(&self, job: &Reserved, id: JobId, error: &Error) -> Result<Option<i64>> {
         let Some(failed) = &self.failed else {
-            return;
+            return Ok(None);
         };
         let record = FailedJob {
             id,
             connection: self.connection.clone(),
             queue: job.queue().to_owned(),
             payload: job.payload().to_owned(),
-            error: error.to_string(),
+            // PostgreSQL can't store a NUL byte in a text column.
+            error: error.to_string().replace('\0', "\u{FFFD}"),
             failed_at: crate::clock::system_timestamp(),
         };
 
-        if let Err(error) = failed.record(&record).await {
+        failed.record(&record).await.map(Some)
+    }
+
+    #[cfg(not(feature = "database"))]
+    #[expect(clippy::unused_async, reason = "the same signature as with a database")]
+    async fn record(&self, _job: &Reserved, _id: JobId, _error: &Error) -> Result<Option<i64>> {
+        Ok(None)
+    }
+
+    #[cfg(feature = "database")]
+    async fn forget_row(&self, row: i64) {
+        if let Some(failed) = &self.failed
+            && let Err(error) = failed.forget_row(row).await
+        {
             Context::expect("a queue worker").report(error);
         }
     }
 
     #[cfg(not(feature = "database"))]
     #[expect(clippy::unused_async, reason = "the same signature as with a database")]
-    async fn record(&self, _job: &Reserved, _id: JobId, _error: &Error) {}
+    async fn forget_row(&self, _row: i64) {}
 
     fn finish(&self, reservation: Reservation) -> bool {
         if reservation == Reservation::Lost {
@@ -212,6 +277,13 @@ struct Run<'a> {
 
 impl Run<'_> {
     async fn attempt(&mut self) -> (Outcome, Option<ContextValues>) {
+        // A job that already failed for good, but couldn't be stored, fails again with its own error
+        // without running, even when it had tries to spare.
+        if self.job.attempts() > 1
+            && let Some(error) = unstored(self.payload.id).instrument(untraced()).await
+        {
+            return (Outcome::Failed { error, retry: false }, None);
+        }
         if let Some(error) = exhausted(self.job, &self.payload, &self.options, self.errors.as_ref())
             .instrument(untraced())
             .await
@@ -372,15 +444,15 @@ impl Run<'_> {
 
     async fn fail(&self, error: &Error, context: Option<&ContextValues>) -> Result<JobOutcome> {
         let (job, payload, place) = (self.job, &self.payload, self.place);
-        match job.fail(error).instrument(untraced()).await? {
-            Failed::Lost => {
-                self.worker.finish(Reservation::Lost);
-                return Ok(JobOutcome::Failed);
+        match self.worker.fail(job, payload.id, error).instrument(untraced()).await? {
+            // The job stays queued until it's stored, so its hooks and events wait until then too.
+            None => {
+                remember_unstored(payload.id, error).instrument(untraced()).await;
+                return Ok(JobOutcome::Retrying);
             }
-            Failed::Removed => {
-                self.worker.record(job, payload.id, error).instrument(untraced()).await;
-            }
-            Failed::Kept => {}
+            Some(Failed::Lost) => return Ok(JobOutcome::Failed),
+            Some(_) if job.attempts() > 1 => forget_unstored(payload.id).instrument(untraced()).await,
+            Some(_) => {}
         }
         self.release_unique().await;
         if tokio::time::timeout(self.timeout, payload.run_failed_hook(place, error, context))
@@ -528,6 +600,43 @@ impl Errors {
             }
         }
     }
+}
+
+/// The cache key holding the error of a job that failed for good but couldn't be stored yet.
+fn unstored_key(id: JobId) -> String {
+    format!("laravel:job-unstored:{id}")
+}
+
+async fn unstored(id: JobId) -> Option<Error> {
+    match crate::cache::get::<String>(&unstored_key(id)).await {
+        Ok(message) => message.map(crate::error::fail),
+        Err(error) => {
+            unstored_cache_failed(&error);
+            None
+        }
+    }
+}
+
+async fn remember_unstored(id: JobId, error: &Error) {
+    if let Err(error) = crate::cache::put(&unstored_key(id), error.to_string(), ERRORS_TTL).await {
+        unstored_cache_failed(&error);
+    }
+}
+
+async fn forget_unstored(id: JobId) {
+    if let Err(error) = crate::cache::forget(&unstored_key(id)).await {
+        unstored_cache_failed(&error);
+    }
+}
+
+fn unstored_cache_failed(error: &Error) {
+    crate::foundation::telemetry::logging(error, || {
+        tracing::warn!(
+            target: "laravel::queue",
+            %error,
+            "A failed job that couldn't be stored couldn't be remembered in the cache"
+        );
+    });
 }
 
 fn cache_failed(error: &Error) {
